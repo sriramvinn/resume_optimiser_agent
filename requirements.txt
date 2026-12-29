@@ -7,3 +7,4 @@ requests
 beautifulsoup4
 python-docx
 streamlit
+urllib3>=2.8,<2.9

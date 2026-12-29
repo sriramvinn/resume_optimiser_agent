@@ -86,6 +86,7 @@ class VerifyLog(BaseModel):
 class Store:
     def __init__(self):
         self._data: dict[str, Any] = {}
+        self.typed = ""  # everything the user wrote; the agent opens only links found here
 
     def put(self, name: str, value: Any) -> None:
         self._data[name] = value
@@ -102,16 +103,27 @@ class Store:
 
 # --- Text extraction ---
 
-def extract_text(source: str) -> str:
+def extract_text(source: str, allow_files: bool = True) -> str:
     source = source.strip()
     if source.startswith(("http://", "https://")):
         return _read_url(source)
+    if not allow_files:
+        return source
     path = Path(source)
     if path.exists():
         if path.suffix.lower() == ".pdf":
             return _read_pdf(path)
+        if path.suffix.lower() == ".docx":
+            return _read_docx(path)
         return path.read_text(encoding="utf-8", errors="ignore")
     return source
+
+
+def _read_docx(path: Path) -> str:
+    import docx
+    doc = docx.Document(str(path))
+    cells = [c.text for t in doc.tables for row in t.rows for c in row.cells]
+    return "\n".join([p.text for p in doc.paragraphs] + cells).strip()
 
 
 def _read_pdf(path: Path) -> str:
@@ -141,6 +153,38 @@ def _linkedin_job_id(url: str) -> str | None:
     return None
 
 
+def _allowed(ip: str, port: int) -> bool:
+    import ipaddress
+    return ipaddress.ip_address(ip).is_global
+
+
+def _get_public(url: str) -> str:
+    """Fetch a page, checking the address of every connection before anything is sent."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3 import HTTPConnectionPool, HTTPSConnectionPool
+
+    def checked(pool):
+        class Connection(pool.ConnectionCls):
+            def _new_conn(self):
+                sock = super()._new_conn()
+                if not _allowed(*sock.getpeername()[:2]):
+                    sock.close()
+                    raise ValueError("this link can't be opened")
+                return sock
+        return type("Checked" + pool.__name__, (pool,), {"ConnectionCls": Connection})
+
+    adapter = HTTPAdapter()
+    adapter.poolmanager.pool_classes_by_scheme = {
+        "http": checked(HTTPConnectionPool), "https": checked(HTTPSConnectionPool)}
+    with requests.Session() as session:
+        session.trust_env = False
+        session.max_redirects = 5
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return session.get(url, timeout=(5, 30), headers={"User-Agent": "Mozilla/5.0"}).text
+
+
 def _read_url(url: str) -> str:
     try:
         import requests
@@ -153,7 +197,7 @@ def _read_url(url: str) -> str:
         url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}"
 
     try:
-        html = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"}).text
+        html = _get_public(url)
     except Exception as e:
         return f"[ERROR fetching URL: {e}]"
     soup = BeautifulSoup(html, "html.parser")
@@ -219,8 +263,8 @@ def rewrite_resume(ev: ResumeContent, match: MatchReport, reqs: Requirements, cr
     return _llm().with_structured_output(ResumeContent).invoke(prompt)
 
 
-def verify_draft(draft: ResumeContent, ev: ResumeContent) -> VerifyLog:
-    prompt = (
+def verify_prompt(draft_json: str, evidence_json: str) -> str:
+    return (
         "Check this rewritten resume for FABRICATION only. A claim is unsupported ONLY if it "
         "invents facts not derivable from the evidence — e.g. a job title/employer/date/degree "
         "that isn't in the evidence, or a specific quantified achievement (numbers, percentages, "
@@ -231,10 +275,14 @@ def verify_draft(draft: ResumeContent, ev: ResumeContent) -> VerifyLog:
         "- Adding ATS keywords that are truly implied by the evidence\n"
         "- Reordering skills or sections\n"
         "- Rewriting the summary to emphasize existing evidence\n\n"
-        "Only set passed=false if there is a genuine fabrication. If unsure, prefer passed=true.\n\n"
-        f"DRAFT:\n{draft.model_dump_json(indent=2)}\n\n"
-        f"EVIDENCE (ground truth):\n{ev.model_dump_json(indent=2)}"
+        "Set passed=false if there is a fabrication. If unsure, set passed=false and name the claim.\n\n"
+        f"DRAFT:\n{draft_json}\n\n"
+        f"EVIDENCE (ground truth):\n{evidence_json}"
     )
+
+
+def verify_draft(draft: ResumeContent, ev: ResumeContent) -> VerifyLog:
+    prompt = verify_prompt(draft.model_dump_json(indent=2), ev.model_dump_json(indent=2))
     return _llm().with_structured_output(VerifyLog).invoke(prompt)
 
 
@@ -273,20 +321,26 @@ def run_workflow(store: Store, max_retries: int = 2) -> str:
     verdict = "clean" if log and log.passed else f"still has issues after {max_retries + 1} attempts"
     return (
         f"Pipeline done. Match score: {match.overall_score}/100. "
-        f"Verify: {verdict}. Draft ready — call export_resume to save."
+        f"Verify: {verdict}. The draft is ready to save."
     )
 
 
 # --- Tools ---
 
-def make_tools(store: Store) -> list:
+def make_tools(store: Store, allow_files: bool = False) -> list:
     """Build the tool set bound to one session's Store, so concurrent
     sessions (e.g. Streamlit users) never share state."""
 
+    def load(source: str) -> str:
+        source = source.strip()
+        if source.startswith(("http://", "https://")) and (source not in store.typed or len(source.split()) != 1):
+            return "[ERROR: only links the user typed can be opened. Ask the user to paste the link.]"
+        return extract_text(source, allow_files)
+
     @tool
     def ingest_resume(source: str) -> str:
-        """Load the user's resume from a file path, URL, or pasted text."""
-        text = extract_text(source)
+        """Load the user's resume from a link or pasted text (a file path works only on the command line)."""
+        text = load(source)
         if text.startswith("[ERROR"):
             return text
         store.put("resume_raw", text)
@@ -294,8 +348,8 @@ def make_tools(store: Store) -> list:
 
     @tool
     def ingest_job(source: str) -> str:
-        """Load the target job posting from a file path, URL, or pasted text."""
-        text = extract_text(source)
+        """Load the target job posting from a link or pasted text (a file path works only on the command line)."""
+        text = load(source)
         if text.startswith("[ERROR"):
             return text
         store.put("jd_raw", text)
@@ -344,7 +398,7 @@ def make_tools(store: Store) -> list:
         )
         new_draft = _llm().with_structured_output(ResumeContent).invoke(prompt)
         store.put("draft", new_draft)
-        return f"Revised {section}. Call export_resume to save."
+        return f"Revised {section}. The new draft is ready to save."
 
     @tool
     def export_resume(filename: str = "optimized_resume.docx") -> str:
@@ -355,7 +409,8 @@ def make_tools(store: Store) -> list:
         render_docx(draft.model_dump(), filename)
         return f"Saved to {filename}."
 
-    return [ingest_resume, ingest_job, run_optimization, ask, revise_section, export_resume]
+    tools = [ingest_resume, ingest_job, run_optimization, ask, revise_section]
+    return tools + [export_resume] if allow_files else tools
 
 
 # --- DOCX rendering ---
@@ -419,7 +474,7 @@ WORKFLOW:
 - User shares a resume (file/URL/text): call ingest_resume.
 - User shares a job (URL/text): call ingest_job.
 - User asks to analyze / optimize / tailor / build: call run_optimization. This runs extract → match → rewrite → verify and stores a draft.
-- To save the .docx: call export_resume.
+- {save_step}
 - Any question about loaded content (resume, job, gaps, what changed, verify results): call ask.
 - Tweak one section of the draft: call revise_section.
 
@@ -429,10 +484,22 @@ RULES:
 - Be concise.
 """
 
-def build_agent(store: Store | None = None):
+
+def system_prompt(allow_files: bool) -> str:
+    step = ("To save the .docx: call export_resume." if allow_files
+            else "To save the .docx: tell the user to press the download button in the sidebar.")
+    return SYSTEM.replace("{save_step}", step)
+
+def build_agent(store: Store | None = None, allow_files: bool = False):
     store = store or Store()
     llm = ChatGoogleGenerativeAI(model=MODEL, google_api_key=os.getenv("GEMINI_API_KEY"))
-    return create_react_agent(llm, make_tools(store), prompt=SYSTEM, checkpointer=MemorySaver())
+    return create_react_agent(llm, make_tools(store, allow_files), prompt=system_prompt(allow_files), checkpointer=MemorySaver())
+
+
+def no_pictures(text: str) -> str:
+    """Turn Markdown pictures into plain links, so showing a reply never loads an address."""
+    import re
+    return re.sub(r"!+\[", "[", text)
 
 
 def _as_text(content) -> str:
@@ -448,7 +515,8 @@ def main():
     if not os.getenv("GEMINI_API_KEY"):
         sys.exit("Set GEMINI_API_KEY first (free key at aistudio.google.com/apikey).")
 
-    agent = build_agent()
+    store = Store()
+    agent = build_agent(store, allow_files=True)
     config = {"configurable": {"thread_id": "resume-session"}}
 
     print("=" * 62)
@@ -466,6 +534,7 @@ def main():
             continue
         if user.lower() in ("exit", "quit"):
             print("Bye!"); break
+        store.typed += user + "\n"
 
         final = None
         for step in agent.stream(

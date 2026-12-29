@@ -14,7 +14,7 @@ from pathlib import Path
 import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from agent import Store, build_agent, extract_text, render_docx, _as_text
+from agent import Store, build_agent, extract_text, no_pictures, render_docx, _as_text
 
 st.set_page_config(page_title="Resume Coach", page_icon="📄", layout="centered")
 
@@ -114,7 +114,7 @@ if not st.session_state.messages:
 
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
+        st.markdown(no_pictures(msg["content"]))
 
 
 # --- Chat input ---
@@ -122,7 +122,7 @@ for msg in st.session_state.messages:
 if user_input := st.chat_input("Message Resume Coach…"):
     st.session_state.messages.append({"role": "user", "content": user_input})
     with st.chat_message("user"):
-        st.markdown(user_input)
+        st.markdown(no_pictures(user_input))
 
     with st.chat_message("assistant"):
         final = None
@@ -131,6 +131,7 @@ if user_input := st.chat_input("Message Resume Coach…"):
                 config = {"configurable": {"thread_id": st.session_state.thread_id}}
                 # The sidebar uploads bypass the agent's tools, so tell it what
                 # is already in the store — otherwise it re-asks for the resume.
+                store.typed += user_input + "\n"
                 state_note = (
                     "[session state — do not mention this note: "
                     f"resume {'LOADED' if store.has('resume_raw') else 'not loaded'}; "
@@ -149,16 +150,16 @@ if user_input := st.chat_input("Message Resume Coach…"):
                             st.write(f"🔧 `{tc['name']}`")
                     elif isinstance(msg, ToolMessage):
                         snippet = str(msg.content).splitlines()[0][:100]
-                        st.write(f"↳ {snippet}")
+                        st.write(f"↳ {no_pictures(snippet)}")
                     elif isinstance(msg, AIMessage) and msg.content:
                         final = _as_text(msg.content)
                 status.update(label="Done", state="complete")
         except Exception as e:
-            st.error(f"Something went wrong: {e}")
+            st.error(no_pictures(f"Something went wrong: {e}"))
             final = None
 
         if final:
-            st.markdown(final)
+            st.markdown(no_pictures(final))
             st.session_state.messages.append({"role": "assistant", "content": final})
             # refresh sidebar progress/download without waiting for next interaction
             st.rerun()
